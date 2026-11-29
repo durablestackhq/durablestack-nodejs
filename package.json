@@ -21,7 +21,7 @@
   "bugs": {
     "url": "https://github.com/durablestackhq/durablestack-nodejs/issues"
   },
-  "homepage": "https://github.com/durablestackhq/durablestack-nodejs#readme",
+  "homepage": "https://durablestack.com",
   "keywords": [
     "durable-jobs",
     "job-scheduler",
@@ -30,7 +30,13 @@
     "postgres",
     "mysql",
     "sqlserver",
-    "sqlite"
+    "sqlite",
+    "queue",
+    "scheduler",
+    "typescript",
+    "opentelemetry",
+    "distributed",
+    "worker"
   ],
   "publishConfig": {
     "access": "public"

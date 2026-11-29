@@ -4,6 +4,12 @@
 
 DurableStack provides recurring scheduling, retries, distributed execution, and worker observability **without requiring Redis, RabbitMQ, or additional queue infrastructure**.
 
+[![npm](https://img.shields.io/npm/v/durablestack)](https://www.npmjs.com/package/durablestack)
+[![npm downloads](https://img.shields.io/npm/dm/durablestack)](https://www.npmjs.com/package/durablestack)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[Website](https://durablestack.com) · [Documentation](https://docs.durablestack.com/docs/v1/nodejs) · [Quick start](https://docs.durablestack.com/docs/v1/start-here/quick-start) · [Compare with BullMQ, Agenda and Bree](https://durablestack.com/alternatives)
+
 ## Why DurableStack?
 
 - **Database-native execution** — Use PostgreSQL, MySQL, SQL Server, or SQLite as the coordination layer.
@@ -70,6 +76,14 @@ import { createDurableStack } from "durablestack";
 const runtime = createDurableStack({ workerName: "test-worker" });
 ```
 
+## When DurableStack is not the right choice
+
+- Redis is already standard in your stack and you need BullMQ's priorities, rate limiting, flows, or very high throughput.
+- MongoDB is your primary datastore and Agenda already covers your scheduling needs.
+- A single process with light scheduling needs is enough, and Bree's simplicity is the better fit.
+
+The [comparison pages](https://durablestack.com/alternatives) cover these tradeoffs in detail, including when to stay put.
+
 ## Requirements
 
 - **Node.js 20 or later** for the PostgreSQL, MySQL, SQL Server, and in-memory providers.
@@ -107,6 +121,8 @@ When `eventing.tenantId`/`eventing.clientSecret` are configured, DurableStack po
 
 ## Getting Started
 
+- [Documentation](https://docs.durablestack.com/docs/v1/nodejs)
+- [Hosted dashboard](https://app.durablestack.com) (optional)
 - Architecture notes: `ARCHITECTURE.md`
 - Contract definitions: `CONTRACTS.md`
 - Contributing guide: `CONTRIBUTING.md`
