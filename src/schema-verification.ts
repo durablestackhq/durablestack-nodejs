@@ -25,6 +25,8 @@ const RUNS_COLUMNS = [
   "max_attempts",
   "lease_owner",
   "lease_until_utc",
+  "lease_token",
+  "fencing_token",
   "payload_json",
   "error_message",
   "created_at_utc"

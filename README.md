@@ -13,7 +13,7 @@ DurableStack provides recurring scheduling, retries, distributed execution, and 
 ## Why DurableStack?
 
 - **Database-native execution** — Use PostgreSQL, MySQL, SQL Server, or SQLite as the coordination layer.
-- **Distributed-safe by default** — Lease-based claiming, heartbeats, and safe reclaim on failure.
+- **Distributed-safe by default** — Lease-based claiming with per-claim fencing tokens, renewals with a local deadline, and safe reclaim on failure.
 - **Production observability** — OpenTelemetry-style event sinks plus optional hosted observability integration.
 - **Cross-runtime direction** — Node.js runtime aligned to the same external contract semantics as the .NET runtime.
 
@@ -97,6 +97,45 @@ The [comparison pages](https://durablestack.com/alternatives) cover these tradeo
 - Runtime command control receipt lifecycle for schedule operations.
 - Hosted observability/eventing integration plus custom sink support.
 - Job autodiscovery (opt-in) with strict or best-effort startup modes.
+
+## Leases, Fencing Tokens, and Lease Loss
+
+Every worker competes for due runs on each poll; a claimed run is held under a time-limited lease that the worker renews while the job runs. If a worker stops renewing (crash, pause, a stalled database call), the lease expires and any worker may reclaim the run as the next attempt.
+
+**Each claim is fenced.** Every claim — including a reclaim of an expired lease — issues a brand-new `leaseToken` and a strictly higher `fencingToken` for the run. Renewal, success, and failure writes are guarded by the token, so an earlier attempt that is still running can never renew, complete, or fail the run once it has been reclaimed. Both values are on the job context:
+
+```ts
+runtime.registerJob("migrate-tickets", async (payload, ctx, signal) => {
+  // ctx.runId, ctx.attempt, ctx.leaseToken, ctx.fencingToken, ctx.signal (=== signal)
+  for (const batch of batches(payload)) {
+    signal.throwIfAborted(); // stop promptly when the lease is lost
+    await createTicketsIdempotently(batch, {
+      // e.g. an idempotency key per item, plus "only write if my fencing token is the newest"
+      idempotencyKey: `${ctx.runId}:${batch.id}`,
+      fencingToken: ctx.fencingToken
+    });
+  }
+});
+```
+
+Use `fencingToken` to fence your own side effects: store the highest token you have seen for a run (or resource) and reject writes carrying a lower one. Combine it with idempotency keys for external APIs that can't check tokens.
+
+**Lease loss stops the attempt.** The job's `AbortSignal` is aborted, with a `DurableStackLeaseLostError` as `signal.reason`, when:
+
+- a renewal finds the lease gone (`reason: "lease-lost"`), or
+- the worker hasn't confirmed a renewal before its own local deadline — last confirmed renewal + `leaseDurationSeconds` − `leaseSafetyMarginSeconds`, measured on a monotonic clock (`reason: "deadline-exceeded"`). This fires before any other worker can reclaim the run, and it does not depend on the renewal call returning: each renewal has its own timeout.
+
+Renewals are sequential, time out after `leaseRenewalTimeoutSeconds`, and are retried with jittered exponential backoff inside the lease window. A result produced after the lease is lost is discarded and logged.
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `leaseDurationSeconds` | `30` | Whole seconds, minimum 1. |
+| `leaseRenewalIntervalSeconds` | lease / 3 | Must be < lease / 2. |
+| `leaseRenewalTimeoutSeconds` | interval / 2 | Must be < interval. |
+| `leaseSafetyMarginSeconds` | max(interval, lease / 4) | Must be ≥ timeout and < lease − interval. |
+| `logger` | `console` | `{ warn, error, info?, debug? }`. |
+
+Invalid combinations throw at startup. Renewal failures and stalls are logged at `warn`; lease loss and local-deadline aborts at `error`; a reclaim of an expired lease is logged at `warn` by the worker that takes it over (attempt N−1 → N). Pass your application's logger so these reach your logs.
 
 ## Sharing a Database with the .NET Runtime
 

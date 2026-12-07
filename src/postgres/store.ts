@@ -33,6 +33,8 @@ function rowToRun(row: Record<string, unknown>): JobRunRecord {
     maxAttempts: Number(row.max_attempts),
     leaseOwner: row.lease_owner ? String(row.lease_owner) : undefined,
     leaseUntilUtc: row.lease_until_utc ? new Date(String(row.lease_until_utc)).toISOString() : undefined,
+    leaseToken: row.lease_token ? String(row.lease_token) : undefined,
+    fencingToken: row.fencing_token === null || row.fencing_token === undefined ? undefined : Number(row.fencing_token),
     // pg auto-parses jsonb into a native JS value, so a truthy check here would
     // incorrectly treat a stored payload of `false`, `0`, or `""` as absent.
     payloadJson: (row.payload_json === null || typeof row.payload_json === "undefined")
@@ -110,7 +112,7 @@ export class PostgresDurableJobStore implements DurableJobStore {
   public async claimDueRuns(workerName: string, batchSize: number, leaseDurationSeconds: number): Promise<JobRunRecord[]> {
     const sql = `
       with candidates as (
-        select id
+        select id, status as prior_status, lease_owner as prior_lease_owner
         from ${q(this.tables.runs)}
         where
           (status = 'pending' and scheduled_for_utc <= now())
@@ -129,25 +131,34 @@ export class PostgresDurableJobStore implements DurableJobStore {
           completed_at_utc = case when (r.attempt + 1) > r.max_attempts then now() else r.completed_at_utc end,
           error_message = case when (r.attempt + 1) > r.max_attempts then coalesce(r.error_message, 'Run exceeded max attempts before claim') else r.error_message end,
           lease_owner = case when (r.attempt + 1) > r.max_attempts then null else $2 end,
-          lease_until_utc = case when (r.attempt + 1) > r.max_attempts then null else now() + $3::interval end
+          lease_until_utc = case when (r.attempt + 1) > r.max_attempts then null else now() + $3::interval end,
+          lease_token = case when (r.attempt + 1) > r.max_attempts then r.lease_token else md5(random()::text || clock_timestamp()::text || r.id::text)::uuid end,
+          fencing_token = r.fencing_token + 1
         from candidates c
         where r.id = c.id
-        returning r.*
+        returning r.*, c.prior_status, c.prior_lease_owner
       )
       select * from updated where status = 'leased' order by scheduled_for_utc asc;
     `;
 
     const result = await this.pool.query(sql, [Math.max(1, Math.floor(batchSize)), workerName, intervalExpr(leaseDurationSeconds)]);
-    return result.rows.map((row) => rowToRun(row));
+    return result.rows.map((row) => {
+      const reclaimed = String(row.prior_status) === "leased";
+      return {
+        ...rowToRun(row),
+        reclaimedExpiredLease: reclaimed,
+        leaseOwnerBeforeClaim: reclaimed && row.prior_lease_owner ? String(row.prior_lease_owner) : undefined
+      };
+    });
   }
 
-  public async markSucceeded(runId: string, workerName: string): Promise<boolean> {
+  public async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
     const sql = `
       update ${q(this.tables.runs)}
       set status = 'succeeded', completed_at_utc = now(), lease_owner = null, lease_until_utc = null, error_message = null
-      where id = $1::uuid and status = 'leased' and lease_owner = $2;
+      where id = $1::uuid and status = 'leased' and lease_owner = $2 and ($3::uuid is null or lease_token = $3::uuid);
     `;
-    const result = await this.pool.query(sql, [runId, workerName]);
+    const result = await this.pool.query(sql, [runId, workerName, leaseToken ?? null]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -166,22 +177,23 @@ export class PostgresDurableJobStore implements DurableJobStore {
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean> {
     const sqlRetry = `
       update ${q(this.tables.runs)}
       set status = 'pending', scheduled_for_utc = $3::timestamptz, lease_owner = null, lease_until_utc = null, error_message = $4
-      where id = $1::uuid and status = 'leased' and lease_owner = $2;
+      where id = $1::uuid and status = 'leased' and lease_owner = $2 and ($5::uuid is null or lease_token = $5::uuid);
     `;
     const sqlFail = `
       update ${q(this.tables.runs)}
       set status = 'failed', completed_at_utc = now(), lease_owner = null, lease_until_utc = null, error_message = $3
-      where id = $1::uuid and status = 'leased' and lease_owner = $2;
+      where id = $1::uuid and status = 'leased' and lease_owner = $2 and ($4::uuid is null or lease_token = $4::uuid);
     `;
 
     const result = retry && retryAtUtc
-      ? await this.pool.query(sqlRetry, [runId, workerName, retryAtUtc, errorMessage])
-      : await this.pool.query(sqlFail, [runId, workerName, errorMessage]);
+      ? await this.pool.query(sqlRetry, [runId, workerName, retryAtUtc, errorMessage, leaseToken ?? null])
+      : await this.pool.query(sqlFail, [runId, workerName, errorMessage, leaseToken ?? null]);
 
     return (result.rowCount ?? 0) > 0;
   }
@@ -447,15 +459,16 @@ export class PostgresDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
     const sql = `
       update ${q(this.tables.runs)}
       set lease_until_utc = now() + $3::interval
       where id = $1::uuid
         and status = 'leased'
-        and lease_owner = $2;
+        and lease_owner = $2
+        and ($4::uuid is null or lease_token = $4::uuid);
     `;
-    const result = await this.pool.query(sql, [runId, workerName, intervalExpr(leaseDurationSeconds)]);
+    const result = await this.pool.query(sql, [runId, workerName, intervalExpr(leaseDurationSeconds), leaseToken ?? null]);
     return (result.rowCount ?? 0) > 0;
   }
 

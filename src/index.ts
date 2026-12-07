@@ -29,3 +29,4 @@ export * from "./sqlite/runtime.js";
 export * from "./observability/http.js";
 export * from "./observability/ingestion.js";
 export * from "./observability/runtime-control.js";
+export * from "./lease-keeper.js";

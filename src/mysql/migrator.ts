@@ -1,8 +1,10 @@
-import { createPool, type Pool } from "mysql2/promise";
+import { createPool, type Pool, type PoolConnection } from "mysql2/promise";
 import { buildSchemaProbes, createSchemaMismatchError } from "../schema-verification.js";
 import { resolveMySqlTableNames, type MySqlTableNames } from "./table-names.js";
 
 const SCHEMA_VERSION = 1;
+// v2: lease_token + fencing_token on the runs table (lease fencing).
+const LEASE_FENCING_SCHEMA_VERSION = 2;
 const MYSQL_IDENTIFIER_MAX_LENGTH = 64;
 
 function qi(name: string): string {
@@ -55,10 +57,7 @@ async function applyMySqlMigrations(pool: Pool, tablePrefix: string | undefined,
 
       const [existing] = await conn.query(`select version from ${qi(tables.migrations)} where version = ?`, [SCHEMA_VERSION]);
       const existingRows = existing as Array<{ version: number }>;
-      if (existingRows.length > 0) {
-        return;
-      }
-
+      if (existingRows.length === 0) {
       await conn.beginTransaction();
 
       await conn.query(`
@@ -123,6 +122,9 @@ async function applyMySqlMigrations(pool: Pool, tablePrefix: string | undefined,
       );
 
       await conn.commit();
+      }
+
+      await applyMySqlLeaseFencing(conn, tables);
     } catch (error) {
       try {
         await conn.rollback();
@@ -140,6 +142,34 @@ async function applyMySqlMigrations(pool: Pool, tablePrefix: string | undefined,
   } finally {
     conn.release();
   }
+}
+
+async function applyMySqlLeaseFencing(conn: PoolConnection, tables: MySqlTableNames): Promise<void> {
+  const [applied] = await conn.query(`select version from ${qi(tables.migrations)} where version = ?`, [LEASE_FENCING_SCHEMA_VERSION]);
+  if ((applied as Array<unknown>).length > 0) {
+    return;
+  }
+
+  // MySQL 8.0 has no "add column if not exists", so check information_schema first.
+  // Existing rows get lease_token null and fencing_token 0.
+  const addColumnIfMissing = async (column: string, definition: string) => {
+    const [rows] = await conn.query(
+      `select 1 from information_schema.columns where table_schema = database() and table_name = ? and column_name = ?`,
+      [tables.runs, column]
+    );
+    if ((rows as Array<unknown>).length === 0) {
+      await conn.query(`alter table ${qi(tables.runs)} add column ${column} ${definition}`);
+    }
+  };
+  await addColumnIfMissing("lease_token", "char(36) null");
+  await addColumnIfMissing("fencing_token", "bigint not null default 0");
+
+  await conn.query(
+    `insert into ${qi(tables.migrations)} (version, applied_at_utc)
+     values (?, utc_timestamp(3))
+     on duplicate key update applied_at_utc = applied_at_utc`,
+    [LEASE_FENCING_SCHEMA_VERSION]
+  );
 }
 
 export function createMySqlPool(connectionString: string): Pool {

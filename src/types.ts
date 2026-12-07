@@ -42,6 +42,22 @@ export interface JobRunRecord {
   maxAttempts: number;
   leaseOwner?: string;
   leaseUntilUtc?: string;
+  /**
+   * Opaque token issued fresh on every claim (including a reclaim of an expired
+   * lease). Store writes for the run are guarded by it, so a previous attempt that
+   * still believes it owns the run can no longer renew, complete or fail it.
+   */
+  leaseToken?: string;
+  /**
+   * Monotonically increasing per-run counter, incremented atomically on every claim.
+   * A higher value always means a later claim, so apps can fence their own writes by
+   * ordering (reject anything older than the newest token they've seen).
+   */
+  fencingToken?: number;
+  /** True when this claim took over a run whose previous lease had expired. */
+  reclaimedExpiredLease?: boolean;
+  /** Lease owner recorded before this claim (only set on a reclaim). */
+  leaseOwnerBeforeClaim?: string;
   payloadJson?: string;
   errorMessage?: string;
 }
@@ -160,7 +176,29 @@ export interface JobContext {
   runId: string;
   jobName: string;
   attempt: number;
+  maxAttempts: number;
   workerName: string;
+  /** Fresh per claim; never reused by a later attempt or reclaim. */
+  leaseToken: string;
+  /** Strictly greater than the fencing token of any earlier claim of this run. */
+  fencingToken: number;
+  /**
+   * Aborted when the worker shuts down, when the lease is lost (a renewal finds it
+   * gone), or when the local lease deadline passes without a confirmed renewal.
+   * The same signal is passed as the handler's third argument.
+   */
+  signal: AbortSignal;
+}
+
+/**
+ * Logger used for DurableStack's own diagnostics. Defaults to `console`.
+ * Lease renewal failures, stalls, lease loss and reclaims are logged at warn/error.
+ */
+export interface DurableStackLogger {
+  debug?(message: string, ...meta: unknown[]): void;
+  info?(message: string, ...meta: unknown[]): void;
+  warn(message: string, ...meta: unknown[]): void;
+  error(message: string, ...meta: unknown[]): void;
 }
 
 export type DurableJobHandler<TPayload = unknown> =
@@ -242,6 +280,18 @@ export interface DurableStackOptions {
   claimBatchSize?: number;
   maxConcurrentRuns?: number;
   leaseDurationSeconds?: number;
+  /** How often a running job's lease is renewed. Default: leaseDurationSeconds / 3. */
+  leaseRenewalIntervalSeconds?: number;
+  /** Per-call timeout for a single renewal attempt. Default: leaseRenewalIntervalSeconds / 2. */
+  leaseRenewalTimeoutSeconds?: number;
+  /**
+   * The job is aborted locally once (last confirmed renewal + leaseDurationSeconds -
+   * leaseSafetyMarginSeconds) passes, before another worker can reclaim the run.
+   * Default: max(leaseRenewalIntervalSeconds, leaseDurationSeconds / 4).
+   */
+  leaseSafetyMarginSeconds?: number;
+  /** Logger for DurableStack diagnostics. Defaults to `console`. */
+  logger?: DurableStackLogger;
   shutdownDrainTimeoutSeconds?: number;
   retryDelaySeconds?: number;
   retryMaxDelaySeconds?: number;
@@ -262,6 +312,10 @@ export interface NormalizedDurableStackOptions {
   claimBatchSize: number;
   maxConcurrentRuns: number;
   leaseDurationSeconds: number;
+  leaseRenewalIntervalSeconds: number;
+  leaseRenewalTimeoutSeconds: number;
+  leaseSafetyMarginSeconds: number;
+  logger: DurableStackLogger;
   shutdownDrainTimeoutSeconds: number;
   retryDelaySeconds: number;
   retryMaxDelaySeconds: number;
@@ -303,14 +357,20 @@ export interface DurableJobStore {
 
   claimDueRuns(workerName: string, batchSize: number, leaseDurationSeconds: number): Promise<JobRunRecord[]>;
 
-  markSucceeded(runId: string, workerName: string): Promise<boolean>;
+  /**
+   * Store write methods take an optional `leaseToken`. When it is supplied, the write
+   * must only apply if the run's current lease token matches (0 rows => lease lost).
+   * The processor always supplies it.
+   */
+  markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean>;
   cancelRun(runId: string): Promise<boolean>;
   markFailed(
     runId: string,
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean>;
 
   getRun(runId: string): Promise<JobRunRecord | undefined>;
@@ -348,7 +408,7 @@ export interface DurableJobStore {
     nextRunAtUtc: string
   ): Promise<boolean>;
 
-  extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean>;
+  extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean>;
 
   tryLeaseRuntimeCommandReceipt(commandId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean>;
   markRuntimeCommandAcknowledged(commandId: string, workerName: string, recordedAtUtc: string): Promise<boolean>;

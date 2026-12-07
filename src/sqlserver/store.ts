@@ -58,6 +58,8 @@ function rowToRun(row: Record<string, unknown>): JobRunRecord {
     status: String(row.status) as RunStatus,
     scheduledForUtc: toDate(row.scheduled_for_utc).toISOString(),
     scheduleSlotUtc: row.schedule_slot_utc ? toDate(row.schedule_slot_utc).toISOString() : undefined,
+    leaseToken: row.lease_token ? toCanonicalId(row.lease_token) : undefined,
+    fencingToken: row.fencing_token === null || row.fencing_token === undefined ? undefined : Number(row.fencing_token),
     startedAtUtc: row.started_at_utc ? toDate(row.started_at_utc).toISOString() : undefined,
     completedAtUtc: row.completed_at_utc ? toDate(row.completed_at_utc).toISOString() : undefined,
     attempt: Number(row.attempt),
@@ -180,7 +182,7 @@ export class SqlServerDurableJobStore implements DurableJobStore {
       const candidateResult = await tx.request()
         .input("batchSize", sql.Int, Math.max(1, Math.floor(batchSize)))
         .query(`
-          select top (@batchSize) id
+          select top (@batchSize) id, status, lease_owner
           from ${q(this.tables.runs)} with (updlock, rowlock, readpast)
           where
             (status = 'pending' and scheduled_for_utc <= sysutcdatetime())
@@ -189,7 +191,9 @@ export class SqlServerDurableJobStore implements DurableJobStore {
           order by scheduled_for_utc asc
         `);
 
-      const ids = candidateResult.recordset.map((x) => String((x as { id: string }).id));
+      const candidates = candidateResult.recordset as Array<{ id: string; status: string; lease_owner: string | null }>;
+      const ids = candidates.map((x) => String(x.id));
+      const priorById = new Map(candidates.map((x) => [toCanonicalId(x.id), x]));
       if (ids.length === 0) {
         await tx.rollback();
         return [];
@@ -208,7 +212,9 @@ export class SqlServerDurableJobStore implements DurableJobStore {
             completed_at_utc = case when (attempt + 1) > max_attempts then sysutcdatetime() else completed_at_utc end,
             error_message = case when (attempt + 1) > max_attempts then isnull(error_message, 'Run exceeded max attempts before claim') else error_message end,
             lease_owner = case when (attempt + 1) > max_attempts then null else @workerName end,
-            lease_until_utc = case when (attempt + 1) > max_attempts then null else dateadd(second, @leaseSeconds, sysutcdatetime()) end
+            lease_until_utc = case when (attempt + 1) > max_attempts then null else dateadd(second, @leaseSeconds, sysutcdatetime()) end,
+            lease_token = case when (attempt + 1) > max_attempts then lease_token else newid() end,
+            fencing_token = fencing_token + 1
           where id in (${idsSql})
         `);
 
@@ -220,21 +226,31 @@ export class SqlServerDurableJobStore implements DurableJobStore {
       `);
 
       await tx.commit();
-      return leasedResult.recordset.map((row) => rowToRun(row as Record<string, unknown>));
+      return leasedResult.recordset.map((row) => {
+        const run = rowToRun(row as Record<string, unknown>);
+        const prior = priorById.get(run.id);
+        const reclaimed = prior?.status === "leased";
+        return {
+          ...run,
+          reclaimedExpiredLease: reclaimed,
+          leaseOwnerBeforeClaim: reclaimed && prior?.lease_owner ? String(prior.lease_owner) : undefined
+        };
+      });
     } catch (error) {
       await tx.rollback();
       throw error;
     }
   }
 
-  public async markSucceeded(runId: string, workerName: string): Promise<boolean> {
+  public async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
     const result = await this.pool.request()
       .input("runId", sql.UniqueIdentifier, runId)
       .input("workerName", sql.NVarChar(256), workerName)
+      .input("leaseToken", sql.UniqueIdentifier, leaseToken ?? null)
       .query(`
         update ${q(this.tables.runs)}
         set status = 'succeeded', completed_at_utc = sysutcdatetime(), lease_owner = null, lease_until_utc = null, error_message = null
-        where id = @runId and status = 'leased' and lease_owner = @workerName
+        where id = @runId and status = 'leased' and lease_owner = @workerName and (@leaseToken is null or lease_token = @leaseToken)
       `);
     return (result.rowsAffected[0] ?? 0) > 0;
   }
@@ -255,18 +271,20 @@ export class SqlServerDurableJobStore implements DurableJobStore {
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean> {
     if (retry && retryAtUtc) {
       const retried = await this.pool.request()
         .input("runId", sql.UniqueIdentifier, runId)
         .input("workerName", sql.NVarChar(256), workerName)
+        .input("leaseToken", sql.UniqueIdentifier, leaseToken ?? null)
         .input("retryAtUtc", sql.DateTime2(3), new Date(retryAtUtc))
         .input("errorMessage", sql.NVarChar(sql.MAX), errorMessage)
         .query(`
           update ${q(this.tables.runs)}
           set status = 'pending', scheduled_for_utc = @retryAtUtc, lease_owner = null, lease_until_utc = null, completed_at_utc = null, error_message = @errorMessage
-          where id = @runId and status = 'leased' and lease_owner = @workerName
+          where id = @runId and status = 'leased' and lease_owner = @workerName and (@leaseToken is null or lease_token = @leaseToken)
         `);
       return (retried.rowsAffected[0] ?? 0) > 0;
     }
@@ -274,11 +292,12 @@ export class SqlServerDurableJobStore implements DurableJobStore {
     const failed = await this.pool.request()
       .input("runId", sql.UniqueIdentifier, runId)
       .input("workerName", sql.NVarChar(256), workerName)
+      .input("leaseToken", sql.UniqueIdentifier, leaseToken ?? null)
       .input("errorMessage", sql.NVarChar(sql.MAX), errorMessage)
       .query(`
         update ${q(this.tables.runs)}
         set status = 'failed', completed_at_utc = sysutcdatetime(), lease_owner = null, lease_until_utc = null, error_message = @errorMessage
-        where id = @runId and status = 'leased' and lease_owner = @workerName
+        where id = @runId and status = 'leased' and lease_owner = @workerName and (@leaseToken is null or lease_token = @leaseToken)
       `);
     return (failed.rowsAffected[0] ?? 0) > 0;
   }
@@ -567,10 +586,11 @@ export class SqlServerDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
     const result = await this.pool.request()
       .input("runId", sql.UniqueIdentifier, runId)
       .input("workerName", sql.NVarChar(256), workerName)
+      .input("leaseToken", sql.UniqueIdentifier, leaseToken ?? null)
       .input("leaseSeconds", sql.Int, Math.max(1, Math.floor(leaseDurationSeconds)))
       .query(`
         update ${q(this.tables.runs)}
@@ -578,6 +598,7 @@ export class SqlServerDurableJobStore implements DurableJobStore {
         where id = @runId
           and status = 'leased'
           and lease_owner = @workerName
+          and (@leaseToken is null or lease_token = @leaseToken)
       `);
     return (result.rowsAffected[0] ?? 0) > 0;
   }

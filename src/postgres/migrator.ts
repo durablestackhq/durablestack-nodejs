@@ -1,8 +1,10 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { buildSchemaProbes, createSchemaMismatchError } from "../schema-verification.js";
 import { resolvePostgresTableNames, type PostgresTableNames } from "./table-names.js";
 
 const SCHEMA_VERSION = 1;
+// v2: lease_token + fencing_token on the runs table (lease fencing).
+const LEASE_FENCING_SCHEMA_VERSION = 2;
 
 function q(name: string): string {
   return `"${name.replace(/"/g, "\"\"")}"`;
@@ -52,10 +54,35 @@ async function applyPostgresMigrations(
     `);
 
     const existing = await client.query(`select version from ${q(tables.migrations)} where version = $1`, [SCHEMA_VERSION]);
-    if (existing.rowCount && existing.rowCount > 0) {
-      await client.query("commit");
-      return;
+    if (!existing.rowCount || existing.rowCount === 0) {
+      await applyPostgresBaseSchema(client, tables);
     }
+
+    const fencing = await client.query(`select version from ${q(tables.migrations)} where version = $1`, [LEASE_FENCING_SCHEMA_VERSION]);
+    if (!fencing.rowCount || fencing.rowCount === 0) {
+      // Idempotent: existing rows get lease_token null and fencing_token 0; the next
+      // claim of any run issues a fresh token and fencing_token 1.
+      await client.query(`alter table ${q(tables.runs)} add column if not exists lease_token uuid null;`);
+      await client.query(`alter table ${q(tables.runs)} add column if not exists fencing_token bigint not null default 0;`);
+      await client.query(
+        `insert into ${q(tables.migrations)} (version, applied_at_utc)
+         values ($1, now())
+         on conflict (version) do nothing`,
+        [LEASE_FENCING_SCHEMA_VERSION]
+      );
+    }
+
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function applyPostgresBaseSchema(client: PoolClient, tables: PostgresTableNames): Promise<void> {
+  {
 
     await client.query(`
       create table if not exists ${q(tables.jobs)} (
@@ -130,12 +157,5 @@ async function applyPostgresMigrations(
        on conflict (version) do nothing`,
       [SCHEMA_VERSION]
     );
-
-    await client.query("commit");
-  } catch (error) {
-    await client.query("rollback");
-    throw error;
-  } finally {
-    client.release();
   }
 }
