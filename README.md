@@ -169,7 +169,7 @@ When `eventing.tenantId`/`eventing.clientSecret` are configured, DurableStack po
 
 ## Status
 
-DurableStack for Node.js is stable at 1.2.x and published on [npm](https://www.npmjs.com/package/durablestack).
+DurableStack for Node.js is stable at 2.0.x and published on [npm](https://www.npmjs.com/package/durablestack).
 
 ---
 

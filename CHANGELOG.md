@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 - 2026-12-07
+
+### Breaking changes
+
+- Custom `DurableJobStore` implementations must issue a new `leaseToken` and an incremented `fencingToken` on every claim. The processor will not run a claimed run that is missing either value. `markSucceeded`, `markFailed` and `extendLease` take an optional trailing `leaseToken`; when it is supplied, the write is rejected if it does not match.
+- Invalid lease timing (for example `leaseDurationSeconds: 0`, or a renewal interval that leaves no room to retry) now throws at startup instead of falling back to the defaults.
+- If every lease renewal fails, the job is aborted at its local deadline instead of running on without a confirmed lease.
+- `JobContext` now requires `leaseToken`, `fencingToken`, `maxAttempts` and `signal`. Code that constructed a context object by hand will not type-check until those fields are added.
+
+### Upgrade
+
+- Start the new version so its migrations run (they run automatically on provider startup) before routing work to it. Do not run 1.x and 2.x workers against the same tables at the same time: 1.x workers do not issue lease tokens.
+- Honour the handler `AbortSignal` and use `fencingToken` (and idempotency keys) for external side effects so a late write from a previous attempt is rejected.
 
 ### Fixed
 
@@ -15,14 +27,3 @@
 - Options `leaseRenewalIntervalSeconds`, `leaseRenewalTimeoutSeconds`, `leaseSafetyMarginSeconds` (validated at startup), and `logger`.
 - Warn/error logs for renewal failures and stalls, lease loss, local-deadline aborts, discarded results, and reclaims of expired leases.
 - Schema version 2 for every provider: `lease_token` and `fencing_token` columns on the runs table, added idempotently by the existing migration step. Existing rows start at fencing token 0.
-
-### Changed
-
-- `DurableJobStore.markSucceeded`, `markFailed`, and `extendLease` take an optional trailing `leaseToken`. Custom store implementations should apply it as an extra guard and issue a new `leaseToken` and incremented `fencingToken` in `claimDueRuns`; the processor refuses to run a claimed run that has neither.
-- Invalid lease timing (for example `leaseDurationSeconds: 0` or a renewal interval that leaves no room to retry) now throws at startup instead of silently falling back to defaults.
-- With every renewal failing, a job is now aborted at its local deadline instead of running on unprotected.
-
-### Upgrading
-
-- Run the new version's migrations (they run automatically on provider startup) before routing work to it, and don't run old and new versions against the same tables at the same time: an older worker doesn't issue lease tokens.
-- Handlers should honour `signal` and use `fencingToken` / idempotency keys for external side effects.
