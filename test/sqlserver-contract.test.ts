@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { SqlServerDurableJobStore } from "../src/sqlserver/store.js";
 import { migrateSqlServer } from "../src/sqlserver/migrator.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
 
 const connectionString = process.env.DURABLESTACK_TEST_SQLSERVER;
 
@@ -348,5 +349,33 @@ test("sqlserver concurrent migrations serialize safely on migration lock (env-ga
     assert.ok(true);
   } finally {
     await Promise.all([storeA.close(), storeB.close()]);
+  }
+});
+
+test("sqlserver reclaim issues a new lease token and higher fencing token; old token rejected (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_SQLSERVER is not set");
+    return;
+  }
+
+  const store = await createIsolatedStore("it_sql_ftok");
+  try {
+    await assertReclaimIssuesNewFencingToken(store);
+  } finally {
+    await store.close();
+  }
+});
+
+test("sqlserver final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_SQLSERVER is not set");
+    return;
+  }
+
+  const store = await createIsolatedStore("it_sql_fin");
+  try {
+    await assertFinalAttemptIsClaimed(store);
+  } finally {
+    await store.close();
   }
 });

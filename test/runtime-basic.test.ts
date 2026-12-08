@@ -376,12 +376,12 @@ test("runtime cancels handler when lease extension fails", async () => {
   class LeaseLosingStore extends InMemoryDurableJobStore {
     private extendCalls = 0;
 
-    override async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+    override async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
       this.extendCalls += 1;
       if (this.extendCalls >= 2) {
         return false;
       }
-      return super.extendLease(runId, workerName, leaseDurationSeconds);
+      return super.extendLease(runId, workerName, leaseDurationSeconds, leaseToken);
     }
   }
 
@@ -419,11 +419,15 @@ test("runtime does not cancel a handler when lease extension throws transiently"
   class FlakyHeartbeatStore extends InMemoryDurableJobStore {
     public failures = 0;
 
-    override async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
-      // Every heartbeat attempt throws (simulating a dropped connection), never
-      // returning `false`. A thrown error must not be treated as lease loss.
-      this.failures += 1;
-      throw new Error("connection reset");
+    override async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
+      // The first renewal attempt throws (simulating a dropped connection), never
+      // returning `false`. A thrown error must not be treated as lease loss; the
+      // retry (with backoff, well inside the lease window) then succeeds.
+      if (this.failures === 0) {
+        this.failures += 1;
+        throw new Error("connection reset");
+      }
+      return super.extendLease(runId, workerName, leaseDurationSeconds, leaseToken);
     }
   }
 
@@ -433,13 +437,14 @@ test("runtime does not cancel a handler when lease extension throws transiently"
     leaseDurationSeconds: 1,
     claimBatchSize: 1,
     maxConcurrentRuns: 1,
-    shutdownDrainTimeoutSeconds: 2
+    shutdownDrainTimeoutSeconds: 2,
+    logger: { warn: () => undefined, error: () => undefined }
   });
 
   let sawAbort = false;
   runtime.registerJob("resilient", async (_payload, _ctx, signal) => {
-    // Runs long enough for several heartbeat attempts (heartbeat interval is
-    // max(250ms, leaseDurationSeconds*500ms) = 500ms here) to all fail.
+    // Runs long enough for several renewals (interval is leaseDurationSeconds / 3
+    // here), the first of which fails.
     await new Promise((resolve) => setTimeout(resolve, 1200));
     sawAbort = signal.aborted;
   });

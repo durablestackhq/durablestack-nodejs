@@ -53,6 +53,8 @@ function rowToRun(row: Record<string, unknown>): JobRunRecord {
     maxAttempts: Number(row.max_attempts),
     leaseOwner: row.lease_owner ? String(row.lease_owner) : undefined,
     leaseUntilUtc: toIsoUtc(row.lease_until_utc),
+    leaseToken: row.lease_token ? String(row.lease_token) : undefined,
+    fencingToken: row.fencing_token === null || row.fencing_token === undefined ? undefined : Number(row.fencing_token),
     // mysql2 auto-parses the json column into a native JS value (including for a
     // stored string payload, which comes back unwrapped rather than as JSON text),
     // so this must always re-stringify rather than pass a string through as-is —
@@ -152,7 +154,7 @@ export class MySqlDurableJobStore implements DurableJobStore {
 
       const [candidateRows] = await conn.query(
         `
-          select id
+          select id, status, lease_owner
           from ${q(this.tables.runs)}
           where
             (status = 'pending' and scheduled_for_utc <= utc_timestamp(3))
@@ -165,7 +167,9 @@ export class MySqlDurableJobStore implements DurableJobStore {
         [Math.max(1, Math.floor(batchSize))]
       );
 
-      const ids = (candidateRows as Array<{ id: string }>).map((x) => x.id);
+      const candidates = candidateRows as Array<{ id: string; status: string; lease_owner: string | null }>;
+      const ids = candidates.map((x) => x.id);
+      const priorById = new Map(candidates.map((x) => [x.id, x]));
       if (ids.length === 0) {
         await conn.rollback();
         return [];
@@ -176,13 +180,19 @@ export class MySqlDurableJobStore implements DurableJobStore {
         `
           update ${q(this.tables.runs)}
           set
-            attempt = attempt + 1,
+            -- MySQL evaluates single-table SET assignments left to right, so later
+            -- expressions see values already assigned. The attempt column is incremented last so
+            -- every max_attempts check uses the pre-claim attempt, matching PostgreSQL
+            -- and SQL Server (which evaluate all SET expressions against the old row).
             status = if((attempt + 1) > max_attempts, 'failed', 'leased'),
             started_at_utc = ifnull(started_at_utc, utc_timestamp(3)),
             completed_at_utc = if((attempt + 1) > max_attempts, utc_timestamp(3), completed_at_utc),
             error_message = if((attempt + 1) > max_attempts, ifnull(error_message, 'Run exceeded max attempts before claim'), error_message),
             lease_owner = if((attempt + 1) > max_attempts, null, ?),
-            lease_until_utc = if((attempt + 1) > max_attempts, null, date_add(utc_timestamp(3), interval ? second))
+            lease_until_utc = if((attempt + 1) > max_attempts, null, date_add(utc_timestamp(3), interval ? second)),
+            lease_token = if((attempt + 1) > max_attempts, lease_token, uuid()),
+            fencing_token = fencing_token + 1,
+            attempt = attempt + 1
           where id in (${idParams})
         `,
         [workerName, Math.max(1, Math.floor(leaseDurationSeconds)), ...ids]
@@ -200,7 +210,15 @@ export class MySqlDurableJobStore implements DurableJobStore {
       );
 
       await conn.commit();
-      return (rows as Array<Record<string, unknown>>).map((row) => rowToRun(row));
+      return (rows as Array<Record<string, unknown>>).map((row) => {
+        const prior = priorById.get(String(row.id));
+        const reclaimed = prior?.status === "leased";
+        return {
+          ...rowToRun(row),
+          reclaimedExpiredLease: reclaimed,
+          leaseOwnerBeforeClaim: reclaimed && prior?.lease_owner ? String(prior.lease_owner) : undefined
+        };
+      });
     } catch (error) {
       await conn.rollback();
       throw error;
@@ -209,14 +227,14 @@ export class MySqlDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async markSucceeded(runId: string, workerName: string): Promise<boolean> {
+  public async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
     const [result] = await this.pool.query(
       `
         update ${q(this.tables.runs)}
         set status = 'succeeded', completed_at_utc = utc_timestamp(3), lease_owner = null, lease_until_utc = null, error_message = null
-        where id = ? and status = 'leased' and lease_owner = ?
+        where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
       `,
-      [runId, workerName]
+      [runId, workerName, leaseToken ?? null, leaseToken ?? null]
     );
     return affectedRows(result) > 0;
   }
@@ -238,8 +256,10 @@ export class MySqlDurableJobStore implements DurableJobStore {
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean> {
+    const token = leaseToken ?? null;
     if (retry && retryAtUtc) {
       const [result] = await this.pool.query(
         `
@@ -250,9 +270,9 @@ export class MySqlDurableJobStore implements DurableJobStore {
               lease_until_utc = null,
               completed_at_utc = null,
               error_message = ?
-          where id = ? and status = 'leased' and lease_owner = ?
+          where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
         `,
-        [toMySqlDateTime(retryAtUtc), errorMessage, runId, workerName]
+        [toMySqlDateTime(retryAtUtc), errorMessage, runId, workerName, token, token]
       );
       return affectedRows(result) > 0;
     }
@@ -261,9 +281,9 @@ export class MySqlDurableJobStore implements DurableJobStore {
       `
         update ${q(this.tables.runs)}
         set status = 'failed', completed_at_utc = utc_timestamp(3), lease_owner = null, lease_until_utc = null, error_message = ?
-        where id = ? and status = 'leased' and lease_owner = ?
+        where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
       `,
-      [errorMessage, runId, workerName]
+      [errorMessage, runId, workerName, token, token]
     );
     return affectedRows(result) > 0;
   }
@@ -553,7 +573,7 @@ export class MySqlDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
     const [result] = await this.pool.query(
       `
         update ${q(this.tables.runs)}
@@ -561,8 +581,9 @@ export class MySqlDurableJobStore implements DurableJobStore {
         where id = ?
           and status = 'leased'
           and lease_owner = ?
+          and (? is null or lease_token = ?)
       `,
-      [Math.max(1, Math.floor(leaseDurationSeconds)), runId, workerName]
+      [Math.max(1, Math.floor(leaseDurationSeconds)), runId, workerName, leaseToken ?? null, leaseToken ?? null]
     );
     return affectedRows(result) > 0;
   }

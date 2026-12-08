@@ -43,6 +43,78 @@ export function createDefaultWorkerName(): string {
   return `${host}-${process.pid}`;
 }
 
+// Tolerance so defaults computed as fractions (lease / 3 + lease / 6 + lease / 3) are
+// not rejected by floating-point rounding.
+const EPSILON_SECONDS = 1e-9;
+
+export interface LeaseTimingOptions {
+  leaseDurationSeconds: number;
+  leaseRenewalIntervalSeconds: number;
+  leaseRenewalTimeoutSeconds: number;
+  leaseSafetyMarginSeconds: number;
+}
+
+function optionalFinite(name: string, value: number | undefined): number | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`DurableStack option '${name}' must be a positive, finite number of seconds (got ${String(value)}).`);
+  }
+  return value;
+}
+
+/**
+ * Resolves the lease timing defaults and validates them. Throws on a configuration
+ * that cannot keep a lease alive safely, rather than silently running a job that
+ * could overlap with a reclaim.
+ *
+ * The store writes leases in whole seconds (minimum 1), so the effective lease
+ * duration used for local deadlines is the same floored value.
+ */
+export function resolveLeaseTiming(input: DurableStackOptions | undefined): LeaseTimingOptions {
+  const rawLease = optionalFinite("leaseDurationSeconds", input?.leaseDurationSeconds) ?? 30;
+  const leaseDurationSeconds = Math.max(1, Math.floor(rawLease));
+  const leaseRenewalIntervalSeconds = optionalFinite("leaseRenewalIntervalSeconds", input?.leaseRenewalIntervalSeconds)
+    ?? leaseDurationSeconds / 3;
+  const leaseRenewalTimeoutSeconds = optionalFinite("leaseRenewalTimeoutSeconds", input?.leaseRenewalTimeoutSeconds)
+    ?? leaseRenewalIntervalSeconds / 2;
+  const leaseSafetyMarginSeconds = optionalFinite("leaseSafetyMarginSeconds", input?.leaseSafetyMarginSeconds)
+    ?? Math.max(leaseRenewalIntervalSeconds, leaseDurationSeconds / 4);
+
+  if (leaseRenewalIntervalSeconds >= leaseDurationSeconds / 2) {
+    throw new Error(
+      `DurableStack option 'leaseRenewalIntervalSeconds' (${leaseRenewalIntervalSeconds}) must be less than half of `
+      + `'leaseDurationSeconds' (${leaseDurationSeconds}) so a failed renewal can be retried before the lease expires.`
+    );
+  }
+  if (leaseRenewalTimeoutSeconds >= leaseRenewalIntervalSeconds) {
+    throw new Error(
+      `DurableStack option 'leaseRenewalTimeoutSeconds' (${leaseRenewalTimeoutSeconds}) must be less than `
+      + `'leaseRenewalIntervalSeconds' (${leaseRenewalIntervalSeconds}).`
+    );
+  }
+  // Same rule as the .NET and Python runtimes: interval + timeout + margin <= lease,
+  // so one slow but successful renewal that takes its full timeout cannot reach the
+  // local deadline with no room to retry.
+  if (leaseRenewalIntervalSeconds + leaseRenewalTimeoutSeconds + leaseSafetyMarginSeconds > leaseDurationSeconds + EPSILON_SECONDS) {
+    throw new Error(
+      `DurableStack options 'leaseRenewalIntervalSeconds' (${leaseRenewalIntervalSeconds}) plus `
+      + `'leaseRenewalTimeoutSeconds' (${leaseRenewalTimeoutSeconds}) must not exceed 'leaseDurationSeconds' `
+      + `(${leaseDurationSeconds}) minus 'leaseSafetyMarginSeconds' (${leaseSafetyMarginSeconds}); otherwise a single slow `
+      + "renewal could outlive the local lease deadline with no room to retry."
+    );
+  }
+  if (leaseSafetyMarginSeconds < leaseRenewalTimeoutSeconds) {
+    throw new Error(
+      `DurableStack option 'leaseSafetyMarginSeconds' (${leaseSafetyMarginSeconds}) must be at least `
+      + `'leaseRenewalTimeoutSeconds' (${leaseRenewalTimeoutSeconds}).`
+    );
+  }
+
+  return { leaseDurationSeconds, leaseRenewalIntervalSeconds, leaseRenewalTimeoutSeconds, leaseSafetyMarginSeconds };
+}
+
 export function normalizeOptions(input: DurableStackOptions | undefined): NormalizedDurableStackOptions {
   const eventing: Required<DurableStackEventingOptions> = {
     ...DEFAULT_EVENTING,
@@ -73,7 +145,8 @@ export function normalizeOptions(input: DurableStackOptions | undefined): Normal
     pollJitterRatio: typeof input?.pollJitterRatio === "number" ? input.pollJitterRatio : 0.2,
     claimBatchSize: Math.max(1, Math.floor(ensurePositive(input?.claimBatchSize, 5))),
     maxConcurrentRuns: Math.max(1, Math.floor(ensurePositive(input?.maxConcurrentRuns, 5))),
-    leaseDurationSeconds: ensurePositive(input?.leaseDurationSeconds, 30),
+    ...resolveLeaseTiming(input),
+    logger: input?.logger ?? console,
     // Zero is a meaningful, legitimate value here ("don't wait for in-flight runs to
     // drain at all") and must not be coerced to the default; only a negative or
     // non-finite value falls back, matching the .NET runtime's ShutdownDrainTimeoutSeconds

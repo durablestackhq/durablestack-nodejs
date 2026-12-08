@@ -3,6 +3,8 @@ import { buildSchemaProbes, createSchemaMismatchError } from "../schema-verifica
 import { resolveSqlServerTableNames, type SqlServerTableNames } from "./table-names.js";
 
 const SCHEMA_VERSION = 1;
+// v2: lease_token + fencing_token on the runs table (lease fencing).
+const LEASE_FENCING_SCHEMA_VERSION = 2;
 const SQLSERVER_MIGRATION_LOCK_TIMEOUT_MS = 30_000;
 
 function qi(name: string): string {
@@ -75,11 +77,9 @@ async function applySqlServerMigrations(
       .input("version", SCHEMA_VERSION)
       .query(`select version from ${qi(tables.migrations)} where version = @version`);
 
-    if ((existing.recordset?.length ?? 0) > 0) {
-      await tx.commit();
-      return;
-    }
+    const baseApplied = (existing.recordset?.length ?? 0) > 0;
 
+    if (!baseApplied) {
     await tx.request().query(`
       if object_id(${ql(tables.jobs)}, 'U') is null
       begin
@@ -148,6 +148,28 @@ async function applySqlServerMigrations(
 
     await tx.request()
       .input("version", SCHEMA_VERSION)
+      .query(`
+        if not exists (select 1 from ${qi(tables.migrations)} where version = @version)
+        begin
+          insert into ${qi(tables.migrations)} (version, applied_at_utc)
+          values (@version, sysutcdatetime());
+        end
+      `);
+    }
+
+    // v2: lease fencing columns. Idempotent; existing rows get lease_token null and
+    // fencing_token 0. Each statement is its own batch so the new columns resolve.
+    await tx.request().query(`
+      if col_length(${ql(tables.runs)}, 'lease_token') is null
+        alter table ${qi(tables.runs)} add lease_token uniqueidentifier null;
+    `);
+    await tx.request().query(`
+      if col_length(${ql(tables.runs)}, 'fencing_token') is null
+        alter table ${qi(tables.runs)} add fencing_token bigint not null
+          constraint ${qi(`df_${tables.runs}_fencing_token`)} default 0;
+    `);
+    await tx.request()
+      .input("version", LEASE_FENCING_SCHEMA_VERSION)
       .query(`
         if not exists (select 1 from ${qi(tables.migrations)} where version = @version)
         begin

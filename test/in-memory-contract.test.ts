@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { InMemoryDurableJobStore } from "../src/in-memory-store.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
 
 test("lease fencing rejects stale worker completion writes", async () => {
   const store = new InMemoryDurableJobStore();
@@ -199,4 +200,12 @@ test("enqueue-if-no-active-run deduplicates pending/leased and allows after term
 
   const allowedAfterTerminal = await store.tryEnqueueIfNoActiveRun("job-a", "job-a", undefined, new Date().toISOString(), 3);
   assert.ok(allowedAfterTerminal);
+});
+
+test("in-memory reclaim issues a new lease token and higher fencing token; old token rejected", async () => {
+  await assertReclaimIssuesNewFencingToken(new InMemoryDurableJobStore());
+});
+
+test("in-memory final allowed attempt is claimed; only a claim after all attempts fails the run", async () => {
+  await assertFinalAttemptIsClaimed(new InMemoryDurableJobStore());
 });

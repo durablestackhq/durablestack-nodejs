@@ -26,6 +26,13 @@ function isActiveStatus(status: RunStatus): boolean {
   return status === RUN_STATUS.PENDING || status === RUN_STATUS.LEASED;
 }
 
+function holdsLease(run: InternalRun, workerName: string, leaseToken: string | undefined): boolean {
+  if (run.status !== RUN_STATUS.LEASED || run.leaseOwner !== workerName) {
+    return false;
+  }
+  return leaseToken === undefined || run.leaseToken === leaseToken;
+}
+
 export class InMemoryDurableJobStore implements DurableJobStore {
   private readonly runs = new Map<string, InternalRun>();
   private readonly recurring = new Map<string, RecurringJobState>();
@@ -87,24 +94,34 @@ export class InMemoryDurableJobStore implements DurableJobStore {
         continue;
       }
 
+      const reclaimed = run.status === RUN_STATUS.LEASED;
+      const previousOwner = run.leaseOwner;
       run.status = RUN_STATUS.LEASED;
       run.attempt += 1;
       run.startedAtUtc = run.startedAtUtc ?? now;
       run.leaseOwner = workerName;
-      run.leaseUntilUtc = addSeconds(now, leaseDurationSeconds);
-      claimed.push(cloneRun(run));
+      run.leaseUntilUtc = addSeconds(now, Math.max(1, Math.floor(leaseDurationSeconds)));
+      // A fresh token and a strictly higher fencing token on every claim, so an
+      // earlier attempt that is still running can't pass any guarded write.
+      run.leaseToken = generateId();
+      run.fencingToken = (run.fencingToken ?? 0) + 1;
+      claimed.push({
+        ...cloneRun(run),
+        reclaimedExpiredLease: reclaimed,
+        leaseOwnerBeforeClaim: reclaimed ? previousOwner : undefined
+      });
     }
 
     return claimed;
   }
 
-  async markSucceeded(runId: string, workerName: string): Promise<boolean> {
+  async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
     const run = this.runs.get(runId);
     if (!run) {
       return false;
     }
 
-    if (run.status !== RUN_STATUS.LEASED || run.leaseOwner !== workerName) {
+    if (!holdsLease(run, workerName, leaseToken)) {
       return false;
     }
 
@@ -139,14 +156,15 @@ export class InMemoryDurableJobStore implements DurableJobStore {
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean> {
     const run = this.runs.get(runId);
     if (!run) {
       return false;
     }
 
-    if (run.status !== RUN_STATUS.LEASED || run.leaseOwner !== workerName) {
+    if (!holdsLease(run, workerName, leaseToken)) {
       return false;
     }
 
@@ -362,17 +380,17 @@ export class InMemoryDurableJobStore implements DurableJobStore {
     return true;
   }
 
-  async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+  async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
     const run = this.runs.get(runId);
     if (!run) {
       return false;
     }
 
-    if (run.status !== RUN_STATUS.LEASED || run.leaseOwner !== workerName) {
+    if (!holdsLease(run, workerName, leaseToken)) {
       return false;
     }
 
-    run.leaseUntilUtc = addSeconds(nowIso(), leaseDurationSeconds);
+    run.leaseUntilUtc = addSeconds(nowIso(), Math.max(1, Math.floor(leaseDurationSeconds)));
     return true;
   }
 

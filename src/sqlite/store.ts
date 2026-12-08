@@ -73,6 +73,8 @@ function rowToRun(row: Record<string, unknown>): JobRunRecord {
     maxAttempts: Number(row.max_attempts),
     leaseOwner: row.lease_owner ? String(row.lease_owner) : undefined,
     leaseUntilUtc: toIsoUtc(row.lease_until_utc),
+    leaseToken: row.lease_token ? String(row.lease_token) : undefined,
+    fencingToken: row.fencing_token === null || row.fencing_token === undefined ? undefined : Number(row.fencing_token),
     payloadJson: row.payload_json ? String(row.payload_json) : undefined,
     errorMessage: row.error_message ? String(row.error_message) : undefined
   };
@@ -204,7 +206,8 @@ export class SqliteDurableJobStore implements DurableJobStore {
                 completed_at_utc = ?,
                 error_message = coalesce(error_message, 'Run exceeded max attempts before claim'),
                 lease_owner = null,
-                lease_until_utc = null
+                lease_until_utc = null,
+                fencing_token = fencing_token + 1
             where id = ?
           `).run(nextAttempt, now, now, id);
           continue;
@@ -216,13 +219,20 @@ export class SqliteDurableJobStore implements DurableJobStore {
               status = 'leased',
               started_at_utc = coalesce(started_at_utc, ?),
               lease_owner = ?,
-              lease_until_utc = ?
+              lease_until_utc = ?,
+              lease_token = ?,
+              fencing_token = fencing_token + 1
           where id = ?
-        `).run(nextAttempt, now, workerName, leaseUntil, id);
+        `).run(nextAttempt, now, workerName, leaseUntil, generateId(), id);
 
         const claimedRow = db.prepare(`select * from ${q(this.tables.runs)} where id = ?`).get(id) as Record<string, unknown> | undefined;
         if (claimedRow && String(claimedRow.status) === RUN_STATUS.LEASED) {
-          claimed.push(rowToRun(claimedRow));
+          const reclaimed = String(row.status) === RUN_STATUS.LEASED;
+          claimed.push({
+            ...rowToRun(claimedRow),
+            reclaimedExpiredLease: reclaimed,
+            leaseOwnerBeforeClaim: reclaimed && row.lease_owner ? String(row.lease_owner) : undefined
+          });
         }
       }
 
@@ -234,13 +244,14 @@ export class SqliteDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async markSucceeded(runId: string, workerName: string): Promise<boolean> {
+  public async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
     const db = this.getDb();
+    const token = leaseToken ?? null;
     const result = db.prepare(`
       update ${q(this.tables.runs)}
       set status = 'succeeded', completed_at_utc = ?, lease_owner = null, lease_until_utc = null, error_message = null
-      where id = ? and status = 'leased' and lease_owner = ?
-    `).run(nowIso(), runId, workerName);
+      where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
+    `).run(nowIso(), runId, workerName, token, token);
     return changes(result) > 0;
   }
 
@@ -259,9 +270,11 @@ export class SqliteDurableJobStore implements DurableJobStore {
     workerName: string,
     errorMessage: string,
     retry: boolean,
-    retryAtUtc: string | undefined
+    retryAtUtc: string | undefined,
+    leaseToken?: string
   ): Promise<boolean> {
     const db = this.getDb();
+    const token = leaseToken ?? null;
     if (retry && retryAtUtc) {
       const retried = db.prepare(`
         update ${q(this.tables.runs)}
@@ -271,16 +284,16 @@ export class SqliteDurableJobStore implements DurableJobStore {
             lease_until_utc = null,
             completed_at_utc = null,
             error_message = ?
-        where id = ? and status = 'leased' and lease_owner = ?
-      `).run(retryAtUtc, errorMessage, runId, workerName);
+        where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
+      `).run(retryAtUtc, errorMessage, runId, workerName, token, token);
       return changes(retried) > 0;
     }
 
     const failed = db.prepare(`
       update ${q(this.tables.runs)}
       set status = 'failed', completed_at_utc = ?, lease_owner = null, lease_until_utc = null, error_message = ?
-      where id = ? and status = 'leased' and lease_owner = ?
-    `).run(nowIso(), errorMessage, runId, workerName);
+      where id = ? and status = 'leased' and lease_owner = ? and (? is null or lease_token = ?)
+    `).run(nowIso(), errorMessage, runId, workerName, token, token);
     return changes(failed) > 0;
   }
 
@@ -563,15 +576,17 @@ export class SqliteDurableJobStore implements DurableJobStore {
     }
   }
 
-  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number): Promise<boolean> {
+  public async extendLease(runId: string, workerName: string, leaseDurationSeconds: number, leaseToken?: string): Promise<boolean> {
     const db = this.getDb();
+    const token = leaseToken ?? null;
     const result = db.prepare(`
       update ${q(this.tables.runs)}
       set lease_until_utc = ?
       where id = ?
         and status = 'leased'
         and lease_owner = ?
-    `).run(addSeconds(nowIso(), Math.max(1, Math.floor(leaseDurationSeconds))), runId, workerName);
+        and (? is null or lease_token = ?)
+    `).run(addSeconds(nowIso(), Math.max(1, Math.floor(leaseDurationSeconds))), runId, workerName, token, token);
     return changes(result) > 0;
   }
 

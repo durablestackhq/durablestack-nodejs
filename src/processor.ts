@@ -4,6 +4,8 @@ import { getEffectiveRunRetentionSeconds } from "./options.js";
 import { DurableJobRegistry } from "./registry.js";
 import type { DurableJobStore, DurableStackEvent, DurableStackEventSink, JobRunRecord, NormalizedDurableStackOptions } from "./types.js";
 import { addSeconds, generateId, nowIso, randomJittered, safeJsonParse, sleep } from "./utils.js";
+import { performance } from "node:perf_hooks";
+import { LeaseKeeper } from "./lease-keeper.js";
 
 function truncateText(value: string, maxLength: number): string {
   if (maxLength <= 0) {
@@ -101,9 +103,20 @@ export class DurableStackProcessor {
     }
 
     const claimCount = Math.max(1, Math.min(available, this.options.claimBatchSize));
+    // Taken before the claim is sent: the store sets the lease expiry no earlier than
+    // this, so the local lease deadline computed from it is conservative.
+    const claimSentAtMs = performance.now();
     const claimed = await this.store.claimDueRuns(this.options.workerName, claimCount, this.options.leaseDurationSeconds);
 
     for (const run of claimed) {
+      if (run.reclaimedExpiredLease) {
+        this.options.logger.warn(
+          `DurableStack reclaimed run with an expired lease: attempt ${run.attempt - 1} -> ${run.attempt}. `
+          + `RunId=${run.id} JobName=${run.jobName} PreviousOwner=${run.leaseOwnerBeforeClaim ?? "unknown"} `
+          + `FencingToken=${run.fencingToken ?? "n/a"} Worker=${this.options.workerName}`
+        );
+      }
+
       await this.publish({
         eventId: generateId(),
         eventType: EVENT_TYPES.JOB_CLAIMED,
@@ -116,7 +129,7 @@ export class DurableStackProcessor {
         workerName: this.options.workerName
       });
 
-      const task = this.executeRunSafely(run, signal);
+      const task = this.executeRunSafely(run, signal, claimSentAtMs);
       this.inFlight.add(task);
       task.finally(() => this.inFlight.delete(task));
     }
@@ -175,15 +188,15 @@ export class DurableStackProcessor {
     await this.store.pruneHistoricalRuns(completedBeforeUtc, this.options.retention.deleteBatchSize);
   }
 
-  private async executeRunSafely(run: JobRunRecord, signal: AbortSignal): Promise<void> {
+  private async executeRunSafely(run: JobRunRecord, signal: AbortSignal, claimSentAtMs: number): Promise<void> {
     try {
-      await this.executeRun(run, signal);
+      await this.executeRun(run, signal, claimSentAtMs);
     } catch {
       // swallowed intentionally for worker loop isolation
     }
   }
 
-  private async executeRun(run: JobRunRecord, signal: AbortSignal): Promise<void> {
+  private async executeRun(run: JobRunRecord, signal: AbortSignal, claimSentAtMs: number): Promise<void> {
     // A missing registration is handled inside the try/catch below like any other job
     // failure — retried, and eventful — rather than failed immediately. In a rolling
     // deployment, a worker that hasn't yet picked up a new job definition can claim a run
@@ -204,46 +217,55 @@ export class DurableStackProcessor {
       workerName: this.options.workerName
     });
 
-    const localAbort = new AbortController();
     const combinedAbort = new AbortController();
-
-    const propagateAbort = () => {
+    const signalAbortListener = () => {
       if (!combinedAbort.signal.aborted) {
-        combinedAbort.abort();
+        combinedAbort.abort(signal.reason);
       }
     };
-
-    const signalAbortListener = () => propagateAbort();
     signal.addEventListener("abort", signalAbortListener, { once: true });
-    localAbort.signal.addEventListener("abort", propagateAbort, { once: true });
     if (signal.aborted) {
-      propagateAbort();
+      signalAbortListener();
     }
 
-    let leaseLost = false;
-    const heartbeatHandle = setInterval(() => {
-      void (async () => {
-        try {
-          const extended = await this.store.extendLease(run.id, this.options.workerName, this.options.leaseDurationSeconds);
-          if (!extended) {
-            // The store explicitly refused the extension: another worker holds the
-            // lease, or the run was cancelled. That is unambiguous lease loss.
-            leaseLost = true;
-            localAbort.abort();
-          }
-        } catch (error) {
-          // A thrown error only means the extension attempt failed transiently (a
-          // dropped connection, a timeout) — it says nothing about who currently
-          // owns the lease. Treating it as loss would cancel healthy long-running
-          // jobs on a momentary blip; log and retry at the next heartbeat instead,
-          // matching the .NET runtime's LeaseHeartbeatJobRunner.
-          const message = error instanceof Error ? error.message : String(error);
-          console.warn(
-            `DurableStack lease heartbeat failed; retrying at next heartbeat interval. RunId=${run.id} JobName=${run.jobName}. ${message}`
-          );
+    if (!run.leaseToken || typeof run.fencingToken !== "number") {
+      // Every built-in store issues both on claim; a custom store that doesn't can't
+      // be fenced, so refuse to run rather than risk a duplicate execution.
+      signal.removeEventListener("abort", signalAbortListener);
+      this.options.logger.error(
+        `DurableStack store returned a claimed run without a lease token or fencing token; not executing it. RunId=${run.id} JobName=${run.jobName}`
+      );
+      return;
+    }
+    const leaseToken = run.leaseToken;
+    const fencingToken = run.fencingToken;
+
+    const keeper = new LeaseKeeper({
+      runId: run.id,
+      jobName: run.jobName,
+      attempt: run.attempt,
+      fencingToken,
+      workerName: this.options.workerName,
+      leaseDurationMs: this.options.leaseDurationSeconds * 1000,
+      renewalIntervalMs: this.options.leaseRenewalIntervalSeconds * 1000,
+      renewalTimeoutMs: this.options.leaseRenewalTimeoutSeconds * 1000,
+      safetyMarginMs: this.options.leaseSafetyMarginSeconds * 1000,
+      confirmedAtMs: claimSentAtMs,
+      renew: () => this.store.extendLease(run.id, this.options.workerName, this.options.leaseDurationSeconds, leaseToken),
+      logger: this.options.logger,
+      onLost: (error) => {
+        if (!combinedAbort.signal.aborted) {
+          combinedAbort.abort(error);
         }
-      })();
-    }, Math.max(250, Math.floor(this.options.leaseDurationSeconds * 500)));
+      }
+    });
+    keeper.start();
+    const discard = (outcome: string) => {
+      this.options.logger.warn(
+        `DurableStack discarding ${outcome} result: lease no longer held (${keeper.lost?.reason ?? "rejected by store"}). `
+        + `RunId=${run.id} JobName=${run.jobName} Attempt=${run.attempt} FencingToken=${fencingToken} Worker=${this.options.workerName}`
+      );
+    };
 
     try {
       if (!registration) {
@@ -255,17 +277,29 @@ export class DurableStackProcessor {
         runId: run.id,
         jobName: run.jobName,
         attempt: run.attempt,
-        workerName: this.options.workerName
+        maxAttempts: run.maxAttempts,
+        workerName: this.options.workerName,
+        leaseToken,
+        fencingToken,
+        signal: combinedAbort.signal
       }, combinedAbort.signal);
 
       // A handler that returns normally has completed its work, even if an
       // abort was signaled while it ran; only a lost lease forfeits the write.
       // Handlers that bail out on abort are expected to throw.
-      if (leaseLost) {
+      keeper.stop();
+      if (keeper.lost?.reason === "lease-lost") {
+        discard("success");
         return;
       }
+      // After a local deadline abort the lease may still be ours in the store; the
+      // token-guarded write below records success only if no other claim happened,
+      // which avoids re-running work that already completed.
 
-      const recorded = await this.store.markSucceeded(run.id, this.options.workerName);
+      const recorded = await this.store.markSucceeded(run.id, this.options.workerName, leaseToken);
+      if (!recorded) {
+        discard("success");
+      }
       if (recorded) {
         await this.publish({
           eventId: generateId(),
@@ -281,7 +315,12 @@ export class DurableStackProcessor {
         });
       }
     } catch (error) {
-      if (signal.aborted && combinedAbort.signal.aborted && !leaseLost) {
+      keeper.stop();
+      if (keeper.lost) {
+        discard("failure");
+        return;
+      }
+      if (signal.aborted && combinedAbort.signal.aborted) {
         return;
       }
 
@@ -312,7 +351,10 @@ export class DurableStackProcessor {
         : 0;
 
       const retryAtUtc = shouldRetry ? addSeconds(nowIso(), retryDelay) : undefined;
-      const recorded = await this.store.markFailed(run.id, this.options.workerName, message, shouldRetry, retryAtUtc);
+      const recorded = await this.store.markFailed(run.id, this.options.workerName, message, shouldRetry, retryAtUtc, leaseToken);
+      if (!recorded) {
+        discard("failure");
+      }
       if (recorded) {
         await this.publish({
           eventId: generateId(),
@@ -360,7 +402,7 @@ export class DurableStackProcessor {
         }
       }
     } finally {
-      clearInterval(heartbeatHandle);
+      keeper.stop();
       signal.removeEventListener("abort", signalAbortListener);
     }
   }

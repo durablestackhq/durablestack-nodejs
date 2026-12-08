@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
 import { SqliteDurableJobStore } from "../src/sqlite/store.js";
 import { migrateSqlite } from "../src/sqlite/migrator.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
+import { resolveSqliteTableNames } from "../src/sqlite/table-names.js";
 
 const enabled = process.env.DURABLESTACK_TEST_SQLITE;
 
@@ -398,6 +400,85 @@ test("sqlite recurring schedule admin APIs update state (env-gated)", async (t) 
     assert.ok(state);
     assert.equal(state?.enabled, false);
     assert.equal(state?.cronExpression, "*/5 * * * *");
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
+test("sqlite reclaim issues a new lease token and higher fencing token; old token rejected (env-gated)", async (t) => {
+  if (!await supportsNodeSqlite()) {
+    t.skip("node:sqlite is not available in this Node runtime");
+    return;
+  }
+
+  if (!enabled) {
+    t.skip("DURABLESTACK_TEST_SQLITE is not set");
+    return;
+  }
+
+  const isolated = await createIsolatedStore("it_sqlt_ftok");
+  try {
+    await assertReclaimIssuesNewFencingToken(isolated.store);
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
+test("sqlite migration upgrades a v1 runs table with lease fencing columns (env-gated)", async (t) => {
+  if (!await supportsNodeSqlite()) {
+    t.skip("node:sqlite is not available in this Node runtime");
+    return;
+  }
+
+  if (!enabled) {
+    t.skip("DURABLESTACK_TEST_SQLITE is not set");
+    return;
+  }
+
+  const tempDir = await mkdtemp(path.join(tmpdir(), "durablestack-sqlite-upgrade-"));
+  const prefix = "upg_";
+  const store = new SqliteDurableJobStore({ databasePath: path.join(tempDir, "store.db"), databaseTablePrefix: prefix });
+  await store.connect();
+  try {
+    const db = store.getDatabase();
+    await migrateSqlite(db, prefix);
+    const runId = await store.enqueue("job-a", "job-a", undefined, new Date().toISOString(), 3);
+
+    // Roll the schema back to v1 to simulate a database created by an earlier release.
+    const tables = resolveSqliteTableNames(prefix);
+    db.exec(`alter table "${tables.runs}" drop column lease_token;`);
+    db.exec(`alter table "${tables.runs}" drop column fencing_token;`);
+    db.exec(`delete from "${tables.migrations}" where version = 2;`);
+
+    await migrateSqlite(db, prefix);
+    await migrateSqlite(db, prefix); // idempotent
+
+    const before = await store.getRun(runId);
+    assert.equal(before?.fencingToken, 0);
+    assert.equal(before?.leaseToken, undefined);
+    const [claimed] = await store.claimDueRuns("worker-a", 1, 30);
+    assert.equal(claimed?.fencingToken, 1);
+    assert.ok(claimed?.leaseToken);
+  } finally {
+    await store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("sqlite final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!await supportsNodeSqlite()) {
+    t.skip("node:sqlite is not available in this Node runtime");
+    return;
+  }
+
+  if (!enabled) {
+    t.skip("DURABLESTACK_TEST_SQLITE is not set");
+    return;
+  }
+
+  const isolated = await createIsolatedStore("it_sqlt_fin");
+  try {
+    await assertFinalAttemptIsClaimed(isolated.store);
   } finally {
     await isolated.cleanup();
   }

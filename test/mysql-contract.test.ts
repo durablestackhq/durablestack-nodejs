@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { MySqlDurableJobStore } from "../src/mysql/store.js";
 import { migrateMySql } from "../src/mysql/migrator.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
 
 const connectionString = process.env.DURABLESTACK_TEST_MYSQL;
 
@@ -442,6 +443,34 @@ test("mysql recurring schedule admin APIs update state (env-gated)", async (t) =
     assert.ok(state);
     assert.equal(state?.enabled, false);
     assert.equal(state?.cronExpression, "*/5 * * * *");
+  } finally {
+    await store.close();
+  }
+});
+
+test("mysql reclaim issues a new lease token and higher fencing token; old token rejected (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_MYSQL is not set");
+    return;
+  }
+
+  const { store } = await createIsolatedStore("it_mysql_fencetok");
+  try {
+    await assertReclaimIssuesNewFencingToken(store);
+  } finally {
+    await store.close();
+  }
+});
+
+test("mysql final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_MYSQL is not set");
+    return;
+  }
+
+  const { store } = await createIsolatedStore("it_mysql_fin");
+  try {
+    await assertFinalAttemptIsClaimed(store);
   } finally {
     await store.close();
   }

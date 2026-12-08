@@ -4,6 +4,8 @@ import { buildSchemaProbes, createSchemaMismatchError } from "../schema-verifica
 import { resolveSqliteTableNames, type SqliteTableNames } from "./table-names.js";
 
 const SCHEMA_VERSION = 1;
+// v2: lease_token + fencing_token on the runs table (lease fencing).
+const LEASE_FENCING_SCHEMA_VERSION = 2;
 const SQLITE_BUSY_RETRY_ATTEMPTS = 25;
 const SQLITE_BUSY_RETRY_DELAY_MS = 100;
 
@@ -69,10 +71,42 @@ function applySqliteMigrations(db: SqliteDatabaseLike, tables: SqliteTableNames)
   const existing = db.prepare(`select version from ${qi(tables.migrations)} where version = ?`).get(SCHEMA_VERSION) as
     | { version: number }
     | undefined;
-  if (existing) {
+  if (!existing) {
+    applySqliteBaseSchema(db, tables);
+  }
+  applySqliteLeaseFencing(db, tables);
+}
+
+function applySqliteLeaseFencing(db: SqliteDatabaseLike, tables: SqliteTableNames): void {
+  const applied = db.prepare(`select version from ${qi(tables.migrations)} where version = ?`).get(LEASE_FENCING_SCHEMA_VERSION);
+  if (applied) {
     return;
   }
 
+  db.exec("begin immediate transaction;");
+  try {
+    // Idempotent: existing rows get lease_token null and fencing_token 0.
+    const columns = db.prepare(`pragma table_info(${qi(tables.runs)})`).all() as Array<{ name: string }>;
+    const names = new Set(columns.map((c) => String(c.name)));
+    if (!names.has("lease_token")) {
+      db.exec(`alter table ${qi(tables.runs)} add column lease_token text null;`);
+    }
+    if (!names.has("fencing_token")) {
+      db.exec(`alter table ${qi(tables.runs)} add column fencing_token integer not null default 0;`);
+    }
+    db.prepare(`
+      insert into ${qi(tables.migrations)} (version, applied_at_utc)
+      values (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      on conflict(version) do nothing
+    `).run(LEASE_FENCING_SCHEMA_VERSION);
+    db.exec("commit;");
+  } catch (error) {
+    db.exec("rollback;");
+    throw error;
+  }
+}
+
+function applySqliteBaseSchema(db: SqliteDatabaseLike, tables: SqliteTableNames): void {
   db.exec("begin immediate transaction;");
   try {
     db.exec(`

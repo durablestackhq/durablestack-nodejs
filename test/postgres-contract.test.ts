@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { PostgresDurableJobStore } from "../src/postgres/store.js";
 import { migratePostgres } from "../src/postgres/migrator.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
+import { resolvePostgresTableNames } from "../src/postgres/table-names.js";
 
 const connectionString = process.env.DURABLESTACK_TEST_POSTGRES;
 
@@ -280,5 +282,64 @@ test("postgres concurrent migrations serialize safely on advisory lock (env-gate
     assert.ok(true);
   } finally {
     await Promise.all([storeA.close(), storeB.close()]);
+  }
+});
+
+test("postgres reclaim issues a new lease token and higher fencing token; old token rejected (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_POSTGRES is not set");
+    return;
+  }
+
+  const store = await createIsolatedStore("it_fencetok");
+  try {
+    await assertReclaimIssuesNewFencingToken(store);
+  } finally {
+    await store.close();
+  }
+});
+
+test("postgres migration upgrades a v1 runs table with lease fencing columns (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_POSTGRES is not set");
+    return;
+  }
+
+  const prefix = `it_upg_${Date.now()}_${Math.floor(Math.random() * 10000)}_`;
+  const store = new PostgresDurableJobStore({ connectionString, databaseTablePrefix: prefix });
+  try {
+    await migratePostgres(store.getPool(), prefix);
+    const runId = await store.enqueue("job-a", "job-a", undefined, new Date().toISOString(), 3);
+
+    // Roll the schema back to v1 to simulate a database created by an earlier release.
+    const tables = resolvePostgresTableNames(prefix);
+    await store.getPool().query(`alter table "${tables.runs}" drop column lease_token, drop column fencing_token`);
+    await store.getPool().query(`delete from "${tables.migrations}" where version = 2`);
+
+    await migratePostgres(store.getPool(), prefix);
+    await migratePostgres(store.getPool(), prefix); // idempotent
+
+    const before = await store.getRun(runId);
+    assert.equal(before?.fencingToken, 0);
+    assert.equal(before?.leaseToken, undefined);
+    const [claimed] = await store.claimDueRuns("worker-a", 1, 30);
+    assert.equal(claimed?.fencingToken, 1);
+    assert.ok(claimed?.leaseToken);
+  } finally {
+    await store.close();
+  }
+});
+
+test("postgres final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_POSTGRES is not set");
+    return;
+  }
+
+  const store = await createIsolatedStore("it_final");
+  try {
+    await assertFinalAttemptIsClaimed(store);
+  } finally {
+    await store.close();
   }
 });
