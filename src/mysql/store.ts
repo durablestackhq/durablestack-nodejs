@@ -180,7 +180,10 @@ export class MySqlDurableJobStore implements DurableJobStore {
         `
           update ${q(this.tables.runs)}
           set
-            attempt = attempt + 1,
+            -- MySQL evaluates single-table SET assignments left to right, so later
+            -- expressions see values already assigned. The attempt column is incremented last so
+            -- every max_attempts check uses the pre-claim attempt, matching PostgreSQL
+            -- and SQL Server (which evaluate all SET expressions against the old row).
             status = if((attempt + 1) > max_attempts, 'failed', 'leased'),
             started_at_utc = ifnull(started_at_utc, utc_timestamp(3)),
             completed_at_utc = if((attempt + 1) > max_attempts, utc_timestamp(3), completed_at_utc),
@@ -188,7 +191,8 @@ export class MySqlDurableJobStore implements DurableJobStore {
             lease_owner = if((attempt + 1) > max_attempts, null, ?),
             lease_until_utc = if((attempt + 1) > max_attempts, null, date_add(utc_timestamp(3), interval ? second)),
             lease_token = if((attempt + 1) > max_attempts, lease_token, uuid()),
-            fencing_token = fencing_token + 1
+            fencing_token = fencing_token + 1,
+            attempt = attempt + 1
           where id in (${idParams})
         `,
         [workerName, Math.max(1, Math.floor(leaseDurationSeconds)), ...ids]

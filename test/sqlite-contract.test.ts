@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
 import { SqliteDurableJobStore } from "../src/sqlite/store.js";
 import { migrateSqlite } from "../src/sqlite/migrator.js";
-import { assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
 import { resolveSqliteTableNames } from "../src/sqlite/table-names.js";
 
 const enabled = process.env.DURABLESTACK_TEST_SQLITE;
@@ -462,5 +462,24 @@ test("sqlite migration upgrades a v1 runs table with lease fencing columns (env-
   } finally {
     await store.close();
     await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("sqlite final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!await supportsNodeSqlite()) {
+    t.skip("node:sqlite is not available in this Node runtime");
+    return;
+  }
+
+  if (!enabled) {
+    t.skip("DURABLESTACK_TEST_SQLITE is not set");
+    return;
+  }
+
+  const isolated = await createIsolatedStore("it_sqlt_fin");
+  try {
+    await assertFinalAttemptIsClaimed(isolated.store);
+  } finally {
+    await isolated.cleanup();
   }
 });

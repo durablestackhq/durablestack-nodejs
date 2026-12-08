@@ -41,3 +41,40 @@ export async function assertReclaimIssuesNewFencingToken(store: DurableJobStore)
   assert.equal(final?.status, "succeeded");
   assert.equal(final?.fencingToken, secondFence);
 }
+
+/**
+ * A claim is refused only once the run has already used all of its attempts. With
+ * maxAttempts = 2 the run must be claimed for attempt 1 and attempt 2, and only the
+ * third claim (attempt 2 already used) marks it failed before claim. Guards against
+ * the MySQL left-to-right SET evaluation bug, where `attempt` was incremented before
+ * the max_attempts checks and the final attempt was never run.
+ */
+export async function assertFinalAttemptIsClaimed(store: DurableJobStore): Promise<void> {
+  const runId = await store.enqueue("job-final", "job-final", undefined, new Date().toISOString(), 2);
+
+  const first = await store.claimDueRuns("worker-a", 1, 30);
+  assert.equal(first.length, 1, "attempt 1 must be claimed");
+  assert.equal(first[0]?.attempt, 1);
+  assert.equal(
+    await store.markFailed(runId, "worker-a", "transient", true, new Date(Date.now() - 1000).toISOString(), first[0]?.leaseToken),
+    true
+  );
+
+  const second = await store.claimDueRuns("worker-a", 1, 30);
+  assert.equal(second.length, 1, "the final allowed attempt (2 of 2) must be claimed, not failed before claim");
+  assert.equal(second[0]?.id, runId);
+  assert.equal(second[0]?.attempt, 2);
+  assert.equal(second[0]?.status, "leased");
+  assert.equal(
+    await store.markFailed(runId, "worker-a", "transient", true, new Date(Date.now() - 1000).toISOString(), second[0]?.leaseToken),
+    true
+  );
+
+  const third = await store.claimDueRuns("worker-a", 1, 30);
+  assert.equal(third.length, 0, "a run that used all attempts must not be claimed again");
+  const final = await store.getRun(runId);
+  assert.equal(final?.status, "failed");
+  // Providers differ on whether this refused claim is counted (the SQL stores record
+  // attempt 3, the in-memory store leaves attempt 2); either way the run is terminal.
+  assert.ok((final?.attempt ?? 0) >= 2);
+}

@@ -17,6 +17,8 @@
 ### Fixed
 
 - **A reclaimed run could run twice with the same ownership.** Lease ownership was checked by worker name only, so when a lease expired while its attempt was still running and the run was reclaimed by a worker with the same name (the same process, or replicas sharing a configured `workerName`), both attempts passed every guard. Each claim now issues a fresh lease token and a strictly higher fencing token, and renewal, success, and failure writes are guarded by the token.
+- **MySQL: the final allowed attempt was never run.** MySQL applies single-table `SET` assignments left to right, so in the claim update `attempt` was incremented before the `max_attempts` checks and each check saw the new attempt. A run with `max_attempts = N` was marked failed before claim on attempt N. The increment now comes last in the `SET` list, so the checks use the pre-claim attempt, as on PostgreSQL, SQL Server, SQLite and in-memory.
+
 - **A stalled renewal never stopped the job.** Renewal calls had no timeout and failures were retried only at the next interval, with no local deadline. Renewals now run one at a time with a per-call timeout and jittered backoff, and the job's `AbortSignal` is aborted when a renewal finds the lease gone or when the local, monotonic-clock lease deadline passes without a confirmed renewal — before another worker can reclaim the run.
 
 ### Added

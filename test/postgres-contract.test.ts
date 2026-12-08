@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { PostgresDurableJobStore } from "../src/postgres/store.js";
 import { migratePostgres } from "../src/postgres/migrator.js";
-import { assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
+import { assertFinalAttemptIsClaimed, assertReclaimIssuesNewFencingToken } from "./lease-fencing-contract.js";
 import { resolvePostgresTableNames } from "../src/postgres/table-names.js";
 
 const connectionString = process.env.DURABLESTACK_TEST_POSTGRES;
@@ -325,6 +325,20 @@ test("postgres migration upgrades a v1 runs table with lease fencing columns (en
     const [claimed] = await store.claimDueRuns("worker-a", 1, 30);
     assert.equal(claimed?.fencingToken, 1);
     assert.ok(claimed?.leaseToken);
+  } finally {
+    await store.close();
+  }
+});
+
+test("postgres final allowed attempt is claimed; only a claim after all attempts fails the run (env-gated)", async (t) => {
+  if (!connectionString) {
+    t.skip("DURABLESTACK_TEST_POSTGRES is not set");
+    return;
+  }
+
+  const store = await createIsolatedStore("it_final");
+  try {
+    await assertFinalAttemptIsClaimed(store);
   } finally {
     await store.close();
   }
