@@ -279,3 +279,94 @@ test("invalid lease timing is rejected at startup", () => {
   );
   assert.doesNotThrow(() => normalizeOptions({ leaseDurationSeconds: 60, leaseRenewalIntervalSeconds: 10, leaseRenewalTimeoutSeconds: 3 }));
 });
+
+test("safety margin must leave room for one slow renewal (interval + timeout + margin <= lease)", () => {
+  // Morgan's example: lease 30, interval 10, timeout 5, margin 19 sums to 34 > 30.
+  assert.throws(
+    () => normalizeOptions({ leaseDurationSeconds: 30, leaseRenewalIntervalSeconds: 10, leaseRenewalTimeoutSeconds: 5, leaseSafetyMarginSeconds: 19 }),
+    /must not exceed 'leaseDurationSeconds' \(30\) minus 'leaseSafetyMarginSeconds' \(19\)/
+  );
+  // Just over the boundary is rejected; exactly on the boundary is accepted (same as .NET/Python).
+  assert.throws(
+    () => normalizeOptions({ leaseDurationSeconds: 30, leaseRenewalIntervalSeconds: 10, leaseRenewalTimeoutSeconds: 5, leaseSafetyMarginSeconds: 15.001 }),
+    /no room to retry/
+  );
+  const boundary = normalizeOptions({ leaseDurationSeconds: 30, leaseRenewalIntervalSeconds: 10, leaseRenewalTimeoutSeconds: 5, leaseSafetyMarginSeconds: 15 });
+  assert.equal(boundary.leaseSafetyMarginSeconds, 15);
+  const ok = normalizeOptions({ leaseDurationSeconds: 30, leaseRenewalIntervalSeconds: 10, leaseRenewalTimeoutSeconds: 5, leaseSafetyMarginSeconds: 14 });
+  assert.equal(ok.leaseSafetyMarginSeconds, 14);
+  // Defaults satisfy the rule for a range of lease durations, including fractional ones.
+  for (const leaseDurationSeconds of [1, 2, 3, 7, 30, 0.5, 45.5]) {
+    assert.doesNotThrow(() => normalizeOptions({ leaseDurationSeconds }), `defaults for lease ${leaseDurationSeconds}`);
+  }
+});
+
+test("completion write carries the claim's lease token and a wrong token is rejected", async () => {
+  type Write = { op: "succeed" | "fail"; token: string | undefined };
+  class RecordingStore extends InMemoryDurableJobStore {
+    public claimedTokens: string[] = [];
+    public writes: Write[] = [];
+    /** Simulates a regression where the processor passes a different token. */
+    public overrideToken: string | undefined;
+
+    override async claimDueRuns(workerName: string, batchSize: number, leaseDurationSeconds: number) {
+      const claimed = await super.claimDueRuns(workerName, batchSize, leaseDurationSeconds);
+      for (const run of claimed) {
+        this.claimedTokens.push(run.leaseToken!);
+      }
+      return claimed;
+    }
+
+    override async markSucceeded(runId: string, workerName: string, leaseToken?: string): Promise<boolean> {
+      const token = this.overrideToken ?? leaseToken;
+      this.writes.push({ op: "succeed", token });
+      return super.markSucceeded(runId, workerName, token);
+    }
+
+    override async markFailed(
+      runId: string,
+      workerName: string,
+      errorMessage: string,
+      retry: boolean,
+      retryAtUtc: string | undefined,
+      leaseToken?: string
+    ): Promise<boolean> {
+      const token = this.overrideToken ?? leaseToken;
+      this.writes.push({ op: "fail", token });
+      return super.markFailed(runId, workerName, errorMessage, retry, retryAtUtc, token);
+    }
+  }
+
+  const silent = { warn: () => undefined, error: () => undefined };
+
+  // Success path.
+  const ok = new RecordingStore();
+  const okProcessor = createProcessor(ok, async () => undefined, { leaseDurationSeconds: 30, logger: silent });
+  const okRunId = await ok.enqueue("job", "job", undefined, new Date().toISOString(), 5);
+  await okProcessor.processOnce(new AbortController().signal);
+  await okProcessor.drainInFlightRuns(5);
+  assert.equal(ok.claimedTokens.length, 1);
+  assert.deepEqual(ok.writes, [{ op: "succeed", token: ok.claimedTokens[0] }]);
+  assert.equal((await ok.getRun(okRunId))?.status, "succeeded");
+
+  // Failure path.
+  const bad = new RecordingStore();
+  const badProcessor = createProcessor(bad, async () => { throw new Error("boom"); }, { leaseDurationSeconds: 30, logger: silent });
+  await bad.enqueue("job", "job", undefined, new Date().toISOString(), 5);
+  await badProcessor.processOnce(new AbortController().signal);
+  await badProcessor.drainInFlightRuns(5);
+  assert.equal(bad.writes.length, 1);
+  assert.equal(bad.writes[0]?.op, "fail");
+  assert.equal(bad.writes[0]?.token, bad.claimedTokens[0]);
+
+  // A completion that carries a different token is rejected, and the run is not
+  // recorded as succeeded.
+  const wrong = new RecordingStore();
+  wrong.overrideToken = "not-the-claims-token";
+  const wrongProcessor = createProcessor(wrong, async () => undefined, { leaseDurationSeconds: 30, logger: silent });
+  const wrongRunId = await wrong.enqueue("job", "job", undefined, new Date().toISOString(), 5);
+  await wrongProcessor.processOnce(new AbortController().signal);
+  await wrongProcessor.drainInFlightRuns(5);
+  assert.deepEqual(wrong.writes, [{ op: "succeed", token: "not-the-claims-token" }]);
+  assert.equal((await wrong.getRun(wrongRunId))?.status, "leased");
+});

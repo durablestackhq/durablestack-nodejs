@@ -118,7 +118,9 @@ runtime.registerJob("migrate-tickets", async (payload, ctx, signal) => {
 });
 ```
 
-Use `fencingToken` to fence your own side effects: store the highest token you have seen for a run (or resource) and reject writes carrying a lower one. Combine it with idempotency keys for external APIs that can't check tokens.
+Use `fencingToken` (and `attempt`) to fence your own side effects: store the highest token you have seen for a run (or resource) and reject writes carrying a lower one. Combine it with idempotency keys for external APIs that can't check tokens.
+
+**Job code that ignores the cancellation signal can keep running after the lease is lost.** `AbortSignal` is cooperative: DurableStack aborts `ctx.signal` (the same object passed as the handler's third argument) as soon as it can no longer prove it holds the lease, but it cannot stop a handler that never checks the signal. DurableStack's own completion write is then rejected by the lease token, but the job can still write to its own external data (APIs, databases, files) and cause duplicates. Honour the signal (`signal.throwIfAborted()`, or check `signal.aborted` / `ctx.signal`) at every point where work can be abandoned, and make every external write idempotent using `fencingToken` and `attempt`.
 
 **Lease loss stops the attempt.** The job's `AbortSignal` is aborted, with a `DurableStackLeaseLostError` as `signal.reason`, when:
 
@@ -132,7 +134,7 @@ Renewals are sequential, time out after `leaseRenewalTimeoutSeconds`, and are re
 | `leaseDurationSeconds` | `30` | Whole seconds, minimum 1. |
 | `leaseRenewalIntervalSeconds` | lease / 3 | Must be < lease / 2. |
 | `leaseRenewalTimeoutSeconds` | interval / 2 | Must be < interval. |
-| `leaseSafetyMarginSeconds` | max(interval, lease / 4) | Must be ≥ timeout and < lease − interval. |
+| `leaseSafetyMarginSeconds` | max(interval, lease / 4) | Must be ≥ timeout. Interval + timeout + margin must be ≤ lease, so one slow renewal still has room to retry before the local deadline. |
 | `logger` | `console` | `{ warn, error, info?, debug? }`. |
 
 Invalid combinations throw at startup. Renewal failures and stalls are logged at `warn`; lease loss and local-deadline aborts at `error`; a reclaim of an expired lease is logged at `warn` by the worker that takes it over (attempt N−1 → N). Pass your application's logger so these reach your logs.

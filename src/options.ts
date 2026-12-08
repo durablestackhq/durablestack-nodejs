@@ -43,6 +43,10 @@ export function createDefaultWorkerName(): string {
   return `${host}-${process.pid}`;
 }
 
+// Tolerance so defaults computed as fractions (lease / 3 + lease / 6 + lease / 3) are
+// not rejected by floating-point rounding.
+const EPSILON_SECONDS = 1e-9;
+
 export interface LeaseTimingOptions {
   leaseDurationSeconds: number;
   leaseRenewalIntervalSeconds: number;
@@ -90,11 +94,15 @@ export function resolveLeaseTiming(input: DurableStackOptions | undefined): Leas
       + `'leaseRenewalIntervalSeconds' (${leaseRenewalIntervalSeconds}).`
     );
   }
-  if (leaseSafetyMarginSeconds >= leaseDurationSeconds - leaseRenewalIntervalSeconds) {
+  // Same rule as the .NET and Python runtimes: interval + timeout + margin <= lease,
+  // so one slow but successful renewal that takes its full timeout cannot reach the
+  // local deadline with no room to retry.
+  if (leaseRenewalIntervalSeconds + leaseRenewalTimeoutSeconds + leaseSafetyMarginSeconds > leaseDurationSeconds + EPSILON_SECONDS) {
     throw new Error(
-      `DurableStack option 'leaseSafetyMarginSeconds' (${leaseSafetyMarginSeconds}) must be less than `
-      + `'leaseDurationSeconds' minus 'leaseRenewalIntervalSeconds' (${leaseDurationSeconds - leaseRenewalIntervalSeconds}), `
-      + "otherwise the local lease deadline would fire before the first renewal."
+      `DurableStack options 'leaseRenewalIntervalSeconds' (${leaseRenewalIntervalSeconds}) plus `
+      + `'leaseRenewalTimeoutSeconds' (${leaseRenewalTimeoutSeconds}) must not exceed 'leaseDurationSeconds' `
+      + `(${leaseDurationSeconds}) minus 'leaseSafetyMarginSeconds' (${leaseSafetyMarginSeconds}); otherwise a single slow `
+      + "renewal could outlive the local lease deadline with no room to retry."
     );
   }
   if (leaseSafetyMarginSeconds < leaseRenewalTimeoutSeconds) {
