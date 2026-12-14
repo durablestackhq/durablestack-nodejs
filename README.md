@@ -8,7 +8,7 @@ DurableStack provides recurring scheduling, retries, distributed execution, and 
 [![npm downloads](https://img.shields.io/npm/dm/durablestack)](https://www.npmjs.com/package/durablestack)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Website](https://durablestack.com) · [Documentation](https://docs.durablestack.com/docs/v1/nodejs) · [Quick start](https://docs.durablestack.com/docs/v1/start-here/quick-start) · [Compare with BullMQ, Agenda and Bree](https://durablestack.com/alternatives)
+[Website](https://durablestack.com) · [Documentation](https://docs.durablestack.com/docs/v2/nodejs) · [Quick start](https://docs.durablestack.com/docs/v2/start-here/quick-start) · [Compare with BullMQ, pg-boss, Agenda and Bree](https://durablestack.com/alternatives)
 
 ## Why DurableStack?
 
@@ -79,6 +79,7 @@ const runtime = createDurableStack({ workerName: "test-worker" });
 ## When DurableStack is not the right choice
 
 - Redis is already standard in your stack and you need BullMQ's priorities, rate limiting, flows, or very high throughput.
+- You write Node.js on PostgreSQL only and want pg-boss's depth: priorities, dead letter queues, transactional sends, job dependencies.
 - MongoDB is your primary datastore and Agenda already covers your scheduling needs.
 - A single process with light scheduling needs is enough, and Bree's simplicity is the better fit.
 
@@ -162,7 +163,7 @@ When `eventing.tenantId`/`eventing.clientSecret` are configured, DurableStack po
 
 ## Getting Started
 
-- [Documentation](https://docs.durablestack.com/docs/v1/nodejs)
+- [Documentation](https://docs.durablestack.com/docs/v2/nodejs)
 - [Hosted dashboard](https://app.durablestack.com) (optional)
 - Architecture notes: `ARCHITECTURE.md`
 - Contract definitions: `CONTRACTS.md`
