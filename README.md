@@ -1,8 +1,8 @@
 # DurableStack (Node.js)
 
-**Run durable background jobs in Node.js using the database you already have.**
+**Scheduled and background jobs for Node.js that behave the same on one process or many, using the database you already have.**
 
-DurableStack provides recurring scheduling, retries, distributed execution, and worker observability **without requiring Redis, RabbitMQ, or additional queue infrastructure**.
+DurableStack stores jobs and recurring schedules in PostgreSQL, MySQL, SQL Server, or SQLite. Workers claim due runs under a lease, and every claim carries a lease token and a fencing token, so a stalled or reclaimed attempt cannot complete a run that another worker has taken over. See [lease fencing](https://docs.durablestack.com/docs/v2/core-concepts/lease-fencing). No Redis or broker required.
 
 [![npm](https://img.shields.io/npm/v/durablestack)](https://www.npmjs.com/package/durablestack)
 [![npm downloads](https://img.shields.io/npm/dm/durablestack)](https://www.npmjs.com/package/durablestack)

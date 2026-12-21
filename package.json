@@ -1,7 +1,7 @@
 {
   "name": "durablestack",
   "version": "2.0.0",
-  "description": "Durable background jobs for Node.js with PostgreSQL, MySQL, SQL Server, SQLite, and in-memory providers.",
+  "description": "Scheduled and background jobs for Node.js on PostgreSQL, MySQL, SQL Server or SQLite. Recurring schedules, retries and lease-fenced workers that are safe across multiple processes. No Redis required.",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
@@ -26,17 +26,22 @@
     "durable-jobs",
     "job-scheduler",
     "background-jobs",
+    "scheduled-jobs",
+    "recurring-jobs",
     "cron",
     "postgres",
+    "postgresql",
     "mysql",
     "sqlserver",
     "sqlite",
     "queue",
     "scheduler",
     "typescript",
+    "nodejs",
     "opentelemetry",
     "distributed",
-    "worker"
+    "worker",
+    "bullmq-alternative"
   ],
   "publishConfig": {
     "access": "public"
